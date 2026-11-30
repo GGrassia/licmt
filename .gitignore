@@ -1,0 +1,3 @@
+licmt
+*.o
+__pycache__/

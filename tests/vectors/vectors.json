@@ -1,0 +1,44 @@
+{
+ "bitstream": 1,
+ "generated_by": "licmt 1.0.0 (reference C)",
+ "vectors": [
+  {
+   "input": "bayer_256x256_t128.pgm",
+   "options": [
+    "-b",
+    "-t",
+    "128"
+   ],
+   "expected": "bayer_256x256_t128.lict",
+   "sha256_expected": "3f257a8471e45b957ae6a1fdf7db2cdf0ad3c117ccabb54ffbbcff9f6b86a4dc"
+  },
+  {
+   "input": "bayer_202x150_t64_edges.pgm",
+   "options": [
+    "-b",
+    "-t",
+    "64"
+   ],
+   "expected": "bayer_202x150_t64_edges.lict",
+   "sha256_expected": "e2ea98ddfcb9365a345f0e4d4cd05bf2592a3b42f9a88bcf1ccea3818a0d3175"
+  },
+  {
+   "input": "gray_200x150_t64.pgm",
+   "options": [
+    "-t",
+    "64"
+   ],
+   "expected": "gray_200x150_t64.lict",
+   "sha256_expected": "6206c8a4da82af080480311b51ab742985c33d7053f6157d0b7d53940351d032"
+  },
+  {
+   "input": "rgb8_96x64_t32.ppm",
+   "options": [
+    "-t",
+    "32"
+   ],
+   "expected": "rgb8_96x64_t32.lict",
+   "sha256_expected": "de529e1534487079bc0a1569fc022c143a495447b1be5608764eb33a27829569"
+  }
+ ]
+}
