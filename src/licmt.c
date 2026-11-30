@@ -1,14 +1,33 @@
+/* licmt - lossless compressor for Bayer sensor mosaics (and 8/16-bit gray/RGB images). */
+/* ---- reproducibility guards: these builds would silently produce an incompatible bitstream ---- */
 #if defined(__i386__) && !defined(__SSE2_MATH__)
-#error "licmt richiede aritmetica SSE2 (compila a 64 bit o con -msse2 -mfpmath=sse): la FPU x87 rompe la riproducibilita'"
+#error "licmt requires SSE2 floating point (64-bit build, or -msse2 -mfpmath=sse): x87 math breaks reproducibility"
 #endif
-#if defined(__FAST_MATH__)
-#error "non compilare licmt con -ffast-math: rompe la riproducibilita' tra macchine"
+#if defined(_M_IX86) && (!defined(_M_IX86_FP) || _M_IX86_FP < 2)
+#error "licmt requires SSE2 floating point (/arch:SSE2 or a 64-bit build): x87 math breaks reproducibility"
 #endif
-#define LICMT_VERSION "1.0.0"
+#if defined(__FAST_MATH__) || defined(_M_FP_FAST)
+#error "do not build licmt with -ffast-math or /fp:fast: it breaks reproducibility between machines"
+#endif
+#if defined(_M_FP_CONTRACT)
+#error "do not build licmt with /fp:contract: FMA contraction breaks reproducibility between machines"
+#endif
+
+#define LICMT_VERSION "1.1.0"
 #define LICT_BITSTREAM 1
-#include <sys/mman.h>
-#include <sys/wait.h>
-#include <unistd.h>
+
+#ifdef _WIN32
+#  define WIN32_LEAN_AND_MEAN
+#  define NOMINMAX
+#  ifndef __USE_MINGW_ANSI_STDIO
+#    define __USE_MINGW_ANSI_STDIO 1
+#  endif
+#  include <windows.h>
+#  include <process.h>
+#else
+#  include <pthread.h>
+#  include <unistd.h>
+#endif
 /*
  * LICM - Lossless Image Context Mixing
  * Compressore lossless per immagini a 8/16 bit (grigio, RGB, mosaico Bayer RAW).
@@ -108,21 +127,27 @@ static void ac_flush(AC *a) { for (int i = 0; i < 4; i++) { ac_put(a, a->x1 >> 2
 #define NIN (NM * 2 + 1)
 typedef struct { U16 p1, p2; U8 n1, n2; } Slot;
 static int rec[1024];
-static Slot *mt[NM]; static int msize[NM];
-static int mctx[NM];          /* contesto del pixel corrente per ogni modello */
-static Slot *cur[NM];
-static int tx[NIN];
 
 /* mixer */
 #define NMIX 2
-static int *mw[NMIX]; static int mnsel[NMIX]; static int msel[NMIX]; static int mdot[NMIX], mpr[NMIX];
 
 /* APM / SSE */
 typedef struct { U16 *t; int n, idx; } APM;
-static APM apm1, apm2;
-static void apm_init(APM *a, int n) {
-    a->n = n; a->t = malloc(sizeof(U16) * n * 33);
-    for (int i = 0; i < n; i++) for (int j = 0; j < 33; j++) a->t[i * 33 + j] = (U16)(squash((j - 16) * 128) * 16);
+
+/* Stato completo del modello: uno per thread, reinizializzato all'inizio di ogni riquadro. */
+typedef struct {
+    Slot *mt[NM]; int msize[NM];
+    int mctx[NM];            /* contesto del pixel corrente per ogni modello */
+    Slot *cur[NM];
+    int tx[NIN];
+    int *mw[NMIX]; int mnsel[NMIX], msel[NMIX], mdot[NMIX], mpr[NMIX];
+    APM apm1, apm2;
+    int pixQE, pixQA, pixQB; /* contesti degli APM */
+} Model;
+static int apm_alloc(APM *a, int n) { a->n = n; a->t = malloc(sizeof(U16) * n * 33); return a->t != NULL; }
+static void apm_reset(APM *a) {
+    for (int i = 0; i < a->n; i++) for (int j = 0; j < 33; j++) a->t[i * 33 + j] = (U16)(squash((j - 16) * 128) * 16);
+    a->idx = 0;
 }
 static int apm_p(APM *a, int pr, int cx) {
     int s = stretch(pr) + 2048, lo = s >> 7, w = s & 127;
@@ -136,23 +161,41 @@ static void apm_upd(APM *a, int y, int rate) {
     a->t[a->idx] += (g - a->t[a->idx]) >> rate;
 }
 
-static int pixQE, pixQA, pixQB; static int dbgon, dbgplane; static double dbgcost[4]; /* per i contesti degli APM */
 
-static void models_init(void) {
-    static const int sz[NM] = {4 * 32, 32 * 64, 27 * 32, 16 * 32, 36 * 32, 48 * 32, 64, 32 * 16 * 4, 32 * 32, 27 * 64 * 16, (1 << HBITS) / NNODE, (1 << HBITS) / NNODE, (1 << HBITS) / NNODE};
+static const int model_sz[NM] = {4 * 32, 32 * 64, 27 * 32, 16 * 32, 36 * 32, 48 * 32, 64, 32 * 16 * 4, 32 * 32, 27 * 64 * 16, (1 << HBITS) / NNODE, (1 << HBITS) / NNODE, (1 << HBITS) / NNODE};
+static const int model_nsel[NMIX] = {NNODE, 32 * 4};
+
+/* tabelle costanti condivise in sola lettura: chiamare una volta prima di avviare i thread */
+static void tables_init(void) {
+    init_stretch();
     for (int i = 0; i < 1024; i++) rec[i] = (int)(65536.0 / (i + 1.6));
-    for (int m = 0; m < NM; m++) {
-        msize[m] = sz[m];
-        mt[m] = malloc(sizeof(Slot) * sz[m] * NNODE);
-        for (int i = 0; i < sz[m] * NNODE; i++) { mt[m][i].p1 = mt[m][i].p2 = 32768; mt[m][i].n1 = mt[m][i].n2 = 0; }
-    }
-    mnsel[0] = NNODE; mnsel[1] = 32 * 4;
-    for (int k = 0; k < NMIX; k++) {
-        mw[k] = malloc(sizeof(int) * NIN * mnsel[k]);
-        for (int i = 0; i < NIN * mnsel[k]; i++) mw[k][i] = (1 << 16) / WINIT;
-    }
-    apm_init(&apm1, NNODE * 32);
-    apm_init(&apm2, NNODE * 64);
+}
+static void model_free(Model *M) {
+    for (int m = 0; m < NM; m++) free(M->mt[m]);
+    for (int k = 0; k < NMIX; k++) free(M->mw[k]);
+    free(M->apm1.t); free(M->apm2.t);
+    memset(M, 0, sizeof *M);
+}
+static int model_alloc(Model *M) {
+    memset(M, 0, sizeof *M);
+    int ok = 1;
+    for (int m = 0; m < NM; m++) { M->msize[m] = model_sz[m]; ok &= (M->mt[m] = malloc(sizeof(Slot) * model_sz[m] * NNODE)) != NULL; }
+    for (int k = 0; k < NMIX; k++) { M->mnsel[k] = model_nsel[k]; ok &= (M->mw[k] = malloc(sizeof(int) * NIN * model_nsel[k])) != NULL; }
+    ok &= apm_alloc(&M->apm1, NNODE * 32);
+    ok &= apm_alloc(&M->apm2, NNODE * 64);
+    if (!ok) model_free(M);
+    return ok;
+}
+/* riporta il modello allo stato iniziale, identico a uno appena creato */
+static void model_reset(Model *M) {
+    for (int m = 0; m < NM; m++)
+        for (int i = 0; i < M->msize[m] * NNODE; i++) { M->mt[m][i].p1 = M->mt[m][i].p2 = 32768; M->mt[m][i].n1 = M->mt[m][i].n2 = 0; }
+    for (int k = 0; k < NMIX; k++)
+        for (int i = 0; i < NIN * M->mnsel[k]; i++) M->mw[k][i] = (1 << 16) / WINIT;
+    apm_reset(&M->apm1); apm_reset(&M->apm2);
+    memset(M->mctx, 0, sizeof M->mctx); memset(M->cur, 0, sizeof M->cur); memset(M->tx, 0, sizeof M->tx);
+    memset(M->msel, 0, sizeof M->msel); memset(M->mdot, 0, sizeof M->mdot); memset(M->mpr, 0, sizeof M->mpr);
+    M->pixQE = M->pixQA = M->pixQB = 0;
 }
 
 static void slot_upd(Slot *s, int y) {
@@ -162,54 +205,53 @@ static void slot_upd(Slot *s, int y) {
 }
 
 /* codifica/decodifica di un bit nel nodo 'node' */
-static int code_bit(AC *a, int dec, int node, int bit) {
+static int code_bit(Model *M, AC *a, int dec, int node, int bit) {
     for (int m = 0; m < NM; m++) {
-        Slot *s = cur[m] = m < NM - NH ? &mt[m][mctx[m] * NNODE + node]
-                 : &mt[m][(((U32)mctx[m] * 2654435761u) ^ ((U32)node * 0x9E3779B1u)) >> (32 - HBITS)];
+        Slot *s = M->cur[m] = m < NM - NH ? &M->mt[m][M->mctx[m] * NNODE + node]
+                 : &M->mt[m][(((U32)M->mctx[m] * 2654435761u) ^ ((U32)node * 0x9E3779B1u)) >> (32 - HBITS)];
         int p1 = s->p1 >> 4, p2 = s->p2 >> 4;
         if (p1 < 1) p1 = 1; if (p1 > 4095) p1 = 4095;
         if (p2 < 1) p2 = 1; if (p2 > 4095) p2 = 4095;
-        tx[2 * m] = stretch(p1); tx[2 * m + 1] = stretch(p2);
+        M->tx[2 * m] = stretch(p1); M->tx[2 * m + 1] = stretch(p2);
     }
-    tx[NIN - 1] = 256;
-    msel[0] = node; msel[1] = pixQE * 4 + (node == 0 ? 0 : node == 1 ? 1 : node < 26 ? 2 : 3);
+    M->tx[NIN - 1] = 256;
+    M->msel[0] = node; M->msel[1] = M->pixQE * 4 + (node == 0 ? 0 : node == 1 ? 1 : node < 26 ? 2 : 3);
     int st = 0;
     for (int k = 0; k < NMIX; k++) {
-        int *w = mw[k] + msel[k] * NIN; I64 dot = 0;
-        for (int i = 0; i < NIN; i++) dot += (I64)tx[i] * w[i];
+        int *w = M->mw[k] + M->msel[k] * NIN; I64 dot = 0;
+        for (int i = 0; i < NIN; i++) dot += (I64)M->tx[i] * w[i];
         int d = (int)(dot >> 16);
         if (d > 2047) d = 2047; if (d < -2047) d = -2047;
-        mdot[k] = d; mpr[k] = squash(d); st += d;
+        M->mdot[k] = d; M->mpr[k] = squash(d); st += d;
     }
     int pm = squash(st / NMIX);
-    int pa1 = apm_p(&apm1, pm, node * 32 + pixQE);
-    int pa2 = apm_p(&apm2, pm, node * 64 + pixQA * 8 + pixQB);
+    int pa1 = apm_p(&M->apm1, pm, node * 32 + M->pixQE);
+    int pa2 = apm_p(&M->apm2, pm, node * 64 + M->pixQA * 8 + M->pixQB);
     int p = (pm * 2 + pa1 * 3 + pa2 * 3 + 4) >> 3;
     if (p < 1) p = 1; if (p > 4095) p = 4095;
 
     bit = ac_code(a, dec, bit, p);
-    if (dbgon) dbgcost[dbgplane] -= log2((bit ? p : 4096 - p) / 4096.0);
 
-    for (int m = 0; m < NM; m++) slot_upd(cur[m], bit);
+    for (int m = 0; m < NM; m++) slot_upd(M->cur[m], bit);
     for (int k = 0; k < NMIX; k++) {
-        int *w = mw[k] + msel[k] * NIN;
-        int err = ((bit << 12) - mpr[k]) * LR;
-        for (int i = 0; i < NIN; i++) w[i] += (tx[i] * err + (1 << (MSH - 1))) >> MSH;
+        int *w = M->mw[k] + M->msel[k] * NIN;
+        int err = ((bit << 12) - M->mpr[k]) * LR;
+        for (int i = 0; i < NIN; i++) w[i] += (M->tx[i] * err + (1 << (MSH - 1))) >> MSH;
     }
-    apm_upd(&apm1, bit, 7); apm_upd(&apm2, bit, 7);
+    apm_upd(&M->apm1, bit, 7); apm_upd(&M->apm2, bit, 7);
     return bit;
 }
 
 /* residuo -> albero binario: zero?, segno, lunghezza unaria, mantissa */
-static int code_residual(AC *a, int dec, int e) {
-    int nz = code_bit(a, dec, 0, e != 0);
+static int code_residual(Model *M, AC *a, int dec, int e) {
+    int nz = code_bit(M, a, dec, 0, e != 0);
     if (!nz) return 0;
-    int sg = code_bit(a, dec, 1, e < 0);
+    int sg = code_bit(M, a, dec, 1, e < 0);
     int v = e < 0 ? -e : e, k = 0;
     if (!dec) { while ((v >> (k + 1)) != 0) k++; }
     int kk = 0;
     while (kk < 24) {
-        int b = code_bit(a, dec, 2 + kk, kk < k);
+        int b = code_bit(M, a, dec, 2 + kk, kk < k);
         if (!b) break;
         kk++;
     }
@@ -218,7 +260,7 @@ static int code_residual(AC *a, int dec, int e) {
     for (int j = 0; j < k; j++) {
         int bitpos = k - 1 - j;
         int sub = j == 0 ? 0 : j == 1 ? 1 + first : 3 + (j - 2 < 4 ? j - 2 : 4);
-        int b = code_bit(a, dec, 26 + k * 8 + sub, (v >> bitpos) & 1);
+        int b = code_bit(M, a, dec, 26 + k * 8 + sub, (v >> bitpos) & 1);
         if (j == 0) first = b;
         r = (r << 1) | b;
     }
@@ -261,7 +303,7 @@ static void ols_upd(OLS *o, const double *x, double y) {
     for (int i = 0; i < n; i++) for (int j = 0; j <= i; j++) {
         double s = o->C[i * OLS_MAX + j] + (i == j ? o->nu : 0.0);
         for (int t = 0; t < j; t++) s -= L[i * OLS_MAX + t] * L[j * OLS_MAX + t];
-        if (i == j) { if (s <= 0) return; L[i * OLS_MAX + i] = __builtin_sqrt(s); }
+        if (i == j) { if (s <= 0) return; L[i * OLS_MAX + i] = sqrt(s); }
         else L[i * OLS_MAX + j] = s / L[j * OLS_MAX + j];
     }
     double z[OLS_MAX];
@@ -286,11 +328,10 @@ typedef struct {
 } Plane;
 
 #define PAD 2
-static double dbg[NPMAX + 1]; static double dbgn;
 #define P(p, x, y) ((p)->v[((y) + PY) * (p)->stride + (x) + PX])
 
 /* processa l'intera immagine (encoder e decoder condividono questo codice) */
-static void process(Plane *pl, int np, AC *a, int dec) {
+static void process(Model *M, Plane *pl, int np, AC *a, int dec) {
     int W = pl[0].w, H = pl[0].h;
     for (int q = 0; q < np; q++) {
         Plane *p = &pl[q]; int mid = (p->maxv + 1) / 2;
@@ -416,27 +457,26 @@ static void process(Plane *pl, int np, AC *a, int dec) {
                 int qmin = clampi(qlog((I64)(smin * 4)), 0, 31);
                 int frac = clampi((int)((pf - pred + 0.5) * 4), 0, 3); /* posizione sub-intera della predizione */
 
-                mctx[0] = (q & 3) * 32 + qE;
-                mctx[1] = qE * 64 + qa * 8 + qb;
-                mctx[2] = tex27 * 32 + qE;
-                mctx[3] = qsp * 32 + qE;
-                mctx[4] = (((sgW + 1) * 3 + (sgN + 1)) * 4 + frac) * 32 + qE;
-                mctx[5] = crossq * 32 + qE;
-                mctx[6] = ((q & 3) * 4 + frac) * 4 + (x & 1) + 2 * (y & 1);
-                mctx[7] = (qmin * 16 + (qE >> 1)) * 4 + (x & 1) + 2 * (y & 1);
-                mctx[8] = (int)(((I64)pred * 32) / (maxval + 1)) * 32 + qE;
-                mctx[9] = (tex27 * 64 + qa * 8 + qb) * 16 + (qE >> 1);
-                pixQE = qE; pixQA = qa; pixQB = qb; dbgplane = q;
+                M->mctx[0] = (q & 3) * 32 + qE;
+                M->mctx[1] = qE * 64 + qa * 8 + qb;
+                M->mctx[2] = tex27 * 32 + qE;
+                M->mctx[3] = qsp * 32 + qE;
+                M->mctx[4] = (((sgW + 1) * 3 + (sgN + 1)) * 4 + frac) * 32 + qE;
+                M->mctx[5] = crossq * 32 + qE;
+                M->mctx[6] = ((q & 3) * 4 + frac) * 4 + (x & 1) + 2 * (y & 1);
+                M->mctx[7] = (qmin * 16 + (qE >> 1)) * 4 + (x & 1) + 2 * (y & 1);
+                M->mctx[8] = (int)(((I64)pred * 32) / (maxval + 1)) * 32 + qE;
+                M->mctx[9] = (tex27 * 64 + qa * 8 + qb) * 16 + (qE >> 1);
+                M->pixQE = qE; M->pixQA = qa; M->pixQB = qb;
 
                 /* codifica */
                 int val;
-                if (!dec) { val = P(p, x, y); code_residual(a, 0, val - pred); }
-                else { val = clampi(pred + code_residual(a, 1, 0), 0, maxval); P(p, x, y) = val; }
+                if (!dec) { val = P(p, x, y); code_residual(M, a, 0, val - pred); }
+                else { val = clampi(pred + code_residual(M, a, 1, 0), 0, maxval); P(p, x, y) = val; }
 
                 /* aggiornamenti */
                 rC[x] = val - pred;
-                for (int i = 0; i < npred; i++) { double d = val - pr[i]; eC[x * NPMAX + i] = (float)(d < 0 ? -d : d); dbg[i] += d < 0 ? -d : d; }
-                dbg[NPMAX] += abs(val - pred); dbgn++;
+                for (int i = 0; i < npred; i++) { double d = val - pr[i]; eC[x * NPMAX + i] = (float)(d < 0 ? -d : d); }
                 static const double mu[2] = {0.006, 0.0008};
                 for (int f = 0; f < 2; f++) {
                     double g = mu[f] * (val - pr[iNL + f]) / nrm;
@@ -511,6 +551,9 @@ static int setup_planes(Image *im, Plane *pl, int perm[4]) {
     (void)perm;
     return np;
 }
+static void planes_free(Plane *pl, int np) {
+    for (int k = 0; k < np; k++) { free(pl[k].v); for (int r = 0; r < 3; r++) { free(pl[k].perr[r]); free(pl[k].res[r]); } }
+}
 static void split(Image *im, Plane *pl, int np, int perm[4]) {
     for (int k = 0; k < np; k++) {
         Plane *p = &pl[k];
@@ -535,11 +578,9 @@ static void merge(Image *im, Plane *pl, int np, int perm[4]) {
     }
 }
 
-static void put32(AC *a, U32 v) { for (int i = 3; i >= 0; i--) ac_put(a, (v >> (8 * i)) & 255); }
-static U32 get32(AC *a) { U32 v = 0; for (int i = 0; i < 4; i++) v = (v << 8) | ac_get(a); return v; }
 
 
-/* ===== contenitore a riquadri (LICT) ===== */
+/* ===== tiled container (LICT) ===== */
 typedef struct { int x, y, w, h; } Tile;
 
 static void detect_perm(Image *im, int perm[4]) {
@@ -555,63 +596,132 @@ static void detect_perm(Image *im, int perm[4]) {
     else { perm[0] = 0; perm[1] = 1; perm[2] = 2; perm[3] = 3; }
 }
 
-static Image subimg(const Image *im, Tile t) {
-    Image s = *im; s.w = t.w; s.h = t.h;
-    s.pix = malloc(sizeof(int) * (size_t)t.w * t.h * im->ch);
-    for (int y = 0; y < t.h; y++)
-        memcpy(s.pix + (size_t)y * t.w * im->ch, im->pix + ((size_t)(t.y + y) * im->w + t.x) * im->ch, sizeof(int) * t.w * im->ch);
-    return s;
-}
-
-/* processo figlio: codifica un riquadro con modelli nuovi */
-static size_t enc_tile(const Image *im, Tile t, int perm[4], U8 *out, size_t cap) {
-    init_stretch(); models_init();
-    Image s = subimg(im, t); Plane pl[4]; AC a; memset(&a, 0, sizeof a);
-    int np = setup_planes(&s, pl, perm); split(&s, pl, np, perm);
-    a.x1 = 0; a.x2 = 0xffffffff; process(pl, np, &a, 0); ac_flush(&a);
-    if (a.pos > cap) return 0;
-    memcpy(out, a.buf, a.pos); return a.pos;
-}
-static void dec_tile(Image *meta, Tile t, int perm[4], const U8 *in, size_t len, U16 *dst) {
-    init_stretch(); models_init();
-    Image s = *meta; s.w = t.w; s.h = t.h; s.pix = calloc((size_t)t.w * t.h * meta->ch, sizeof(int));
-    Plane pl[4]; AC a; memset(&a, 0, sizeof a);
-    a.buf = malloc(len + 8); memcpy(a.buf, in, len); a.len = len; a.pos = 0;
-    int np = setup_planes(&s, pl, perm); ac_init_dec(&a); process(pl, np, &a, 1); merge(&s, pl, np, perm);
-    for (int y = 0; y < t.h; y++) for (int x = 0; x < t.w * meta->ch; x++)
-        dst[((size_t)(t.y + y) * meta->w) * meta->ch + (size_t)t.x * meta->ch + x] = (U16)s.pix[(size_t)y * t.w * meta->ch + x];
-}
-
-static int run_jobs(int n, int jobs, int (*fn)(int, void *), void *ctx) {
-    int running = 0, next = 0, fail = 0;
-    while (next < n || running) {
-        while (running < jobs && next < n) {
-            pid_t p = fork();
-            if (p == 0) _exit(fn(next, ctx));
-            if (p < 0) return 1;
-            running++; next++;
-        }
-        int st; if (wait(&st) > 0) { running--; if (!WIFEXITED(st) || WEXITSTATUS(st)) fail = 1; }
-    }
-    return fail;
-}
-
-typedef struct { Image *im; Tile *t; int *perm; U8 *buf; size_t *off, *cap, *len; U16 *dst; } Ctx;
-static int job_enc(int i, void *c) { Ctx *x = c; size_t n = enc_tile(x->im, x->t[i], x->perm, x->buf + x->off[i], x->cap[i]); if (!n) return 2; x->len[i] = n; return 0; }
-static int job_dec(int i, void *c) { Ctx *x = c; dec_tile(x->im, x->t[i], x->perm, x->buf + x->off[i], x->len[i], x->dst); return 0; }
-
-static void *shm(size_t n) { void *p = mmap(NULL, n ? n : 1, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0); return p == MAP_FAILED ? NULL : p; }
-static void w32(FILE *f, U32 v) { for (int i = 3; i >= 0; i--) fputc((v >> (8 * i)) & 255, f); }
-static U32 r32(const U8 *p) { return ((U32)p[0] << 24) | ((U32)p[1] << 16) | ((U32)p[2] << 8) | p[3]; }
-
 static int make_tiles(int W, int H, int T, Tile **out) {
-    int nx = (W + T - 1) / T, ny = (H + T - 1) / T; Tile *t = malloc(sizeof(Tile) * nx * ny); int n = 0;
-    for (int y = 0; y < H; y += T) for (int x = 0; x < W; x += T) { t[n].x = x; t[n].y = y; t[n].w = W - x < T ? W - x : T; t[n].h = H - y < T ? H - y : T; n++; }
+    int nx = (W + T - 1) / T, ny = (H + T - 1) / T, n = 0;
+    Tile *t = malloc(sizeof(Tile) * (size_t)nx * ny);
+    if (!t) return -1;
+    for (int y = 0; y < H; y += T) for (int x = 0; x < W; x += T) {
+        t[n].x = x; t[n].y = y; t[n].w = W - x < T ? W - x : T; t[n].h = H - y < T ? H - y : T; n++;
+    }
     *out = t; return n;
 }
 
+/* encode one tile with a freshly reset model; returns 0 on allocation failure */
+static int enc_tile(Model *M, const Image *im, Tile t, const int perm_in[4], U8 **out, size_t *len) {
+    int perm[4]; memcpy(perm, perm_in, sizeof perm);
+    model_reset(M);
+    Image s = *im; s.w = t.w; s.h = t.h;
+    s.pix = malloc(sizeof(int) * (size_t)t.w * t.h * im->ch);
+    if (!s.pix) return 0;
+    for (int y = 0; y < t.h; y++)
+        memcpy(s.pix + (size_t)y * t.w * im->ch, im->pix + ((size_t)(t.y + y) * im->w + t.x) * im->ch, sizeof(int) * t.w * im->ch);
+    Plane pl[4]; AC a; memset(&a, 0, sizeof a);
+    int np = setup_planes(&s, pl, perm); split(&s, pl, np, perm);
+    a.x1 = 0; a.x2 = 0xffffffff; process(M, pl, np, &a, 0); ac_flush(&a);
+    planes_free(pl, np); free(s.pix);
+    *out = a.buf; *len = a.pos;
+    return a.buf != NULL;
+}
+
+/* decode one tile into the shared output buffer (tiles never overlap) */
+static int dec_tile(Model *M, const Image *meta, Tile t, const int perm_in[4], const U8 *in, size_t len, U16 *dst) {
+    int perm[4]; memcpy(perm, perm_in, sizeof perm);
+    model_reset(M);
+    Image s = *meta; s.w = t.w; s.h = t.h;
+    s.pix = calloc((size_t)t.w * t.h * meta->ch, sizeof(int));
+    AC a; memset(&a, 0, sizeof a);
+    a.buf = malloc(len + 8);
+    if (!s.pix || !a.buf) { free(s.pix); free(a.buf); return 0; }
+    memcpy(a.buf, in, len); a.len = len; a.pos = 0;
+    Plane pl[4];
+    int np = setup_planes(&s, pl, perm); ac_init_dec(&a); process(M, pl, np, &a, 1); merge(&s, pl, np, perm);
+    for (int y = 0; y < t.h; y++) for (int x = 0; x < t.w * meta->ch; x++)
+        dst[((size_t)(t.y + y) * meta->w) * meta->ch + (size_t)t.x * meta->ch + x] = (U16)s.pix[(size_t)y * t.w * meta->ch + x];
+    planes_free(pl, np); free(s.pix); free(a.buf);
+    return 1;
+}
+
+/* ===== portable threads ===== */
+#ifdef _WIN32
+typedef HANDLE thr_t;
+typedef CRITICAL_SECTION lock_t;
+#define THR_FN unsigned __stdcall
+static void lock_init(lock_t *l) { InitializeCriticalSection(l); }
+static void lock_on(lock_t *l) { EnterCriticalSection(l); }
+static void lock_off(lock_t *l) { LeaveCriticalSection(l); }
+static void lock_done(lock_t *l) { DeleteCriticalSection(l); }
+static int thr_start(thr_t *t, unsigned (__stdcall *fn)(void *), void *arg) { *t = (HANDLE)_beginthreadex(NULL, 0, fn, arg, 0, NULL); return *t != 0; }
+static void thr_join(thr_t t) { WaitForSingleObject(t, INFINITE); CloseHandle(t); }
+static int ncores(void) { SYSTEM_INFO si; GetSystemInfo(&si); return si.dwNumberOfProcessors > 0 ? (int)si.dwNumberOfProcessors : 1; }
+#else
+typedef pthread_t thr_t;
+typedef pthread_mutex_t lock_t;
+#define THR_FN void *
+static void lock_init(lock_t *l) { pthread_mutex_init(l, NULL); }
+static void lock_on(lock_t *l) { pthread_mutex_lock(l); }
+static void lock_off(lock_t *l) { pthread_mutex_unlock(l); }
+static void lock_done(lock_t *l) { pthread_mutex_destroy(l); }
+static int thr_start(thr_t *t, void *(*fn)(void *), void *arg) { return pthread_create(t, NULL, fn, arg) == 0; }
+static void thr_join(thr_t t) { pthread_join(t, NULL); }
+static int ncores(void) { long n = sysconf(_SC_NPROCESSORS_ONLN); return n > 0 ? (int)n : 1; }
+#endif
+
+typedef struct {
+    int dec, n, next, fail;
+    lock_t lock;
+    const Image *im; const Tile *t; const int *perm;
+    U8 **out; size_t *len;                  /* encode: one buffer per tile */
+    const U8 *in; const size_t *off;        /* decode: input stream and tile offsets */
+    U16 *dst;                               /* decode: shared output */
+} Job;
+
+static THR_FN worker(void *arg) {
+    Job *j = arg;
+    Model *M = malloc(sizeof(Model));
+    if (!M || !model_alloc(M)) { free(M); lock_on(&j->lock); j->fail = 1; lock_off(&j->lock); return 0; }
+    for (;;) {
+        lock_on(&j->lock); int i = j->fail ? j->n : j->next++; lock_off(&j->lock);
+        if (i >= j->n) break;
+        int ok = j->dec ? dec_tile(M, j->im, j->t[i], j->perm, j->in + j->off[i], j->len[i], j->dst)
+                        : enc_tile(M, j->im, j->t[i], j->perm, &j->out[i], &j->len[i]);
+        if (!ok) { lock_on(&j->lock); j->fail = 1; lock_off(&j->lock); }
+    }
+    model_free(M); free(M);
+    return 0;
+}
+
+/* runs all tiles on 'jobs' threads; the output never depends on the number of threads */
+static int run_jobs(Job *j, int jobs) {
+    if (jobs > j->n) jobs = j->n;
+    if (jobs < 1) jobs = 1;
+    thr_t *th = malloc(sizeof(thr_t) * jobs);
+    if (!th) return 1;
+    lock_init(&j->lock); j->next = 0; j->fail = 0;
+    int started = 0;
+    for (; started < jobs; started++) if (!thr_start(&th[started], worker, j)) break;
+    if (started == 0) j->fail = 1;
+    for (int k = 0; k < started; k++) thr_join(th[k]);
+    lock_done(&j->lock); free(th);
+    return j->fail;
+}
+
+/* ===== file I/O (64-bit safe, no ftell) ===== */
+static U8 *read_all(const char *fn, size_t *len) {
+    FILE *f = fopen(fn, "rb"); if (!f) return NULL;
+    size_t cap = 1 << 20, n = 0; U8 *b = malloc(cap);
+    while (b) {
+        if (n == cap) { U8 *nb = realloc(b, cap * 2); if (!nb) { free(b); b = NULL; break; } b = nb; cap *= 2; }
+        size_t r = fread(b + n, 1, cap - n, f); n += r;
+        if (r == 0) break;
+    }
+    if (b && ferror(f)) { free(b); b = NULL; }
+    fclose(f); *len = n; return b;
+}
+static void w32(FILE *f, U32 v) { for (int i = 3; i >= 0; i--) fputc((v >> (8 * i)) & 255, f); }
+static U32 r32(const U8 *p) { return ((U32)p[0] << 24) | ((U32)p[1] << 16) | ((U32)p[2] << 8) | p[3]; }
+
 int main(int argc, char **argv) {
-    int bayer = 0, T = 512, jobs = (int)sysconf(_SC_NPROCESSORS_ONLN), ai = 2;
+    int bayer = 0, T = 512, jobs = ncores(), ai = 2;
     if (argc == 2 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "v"))) {
         printf("licmt %s (bitstream LICT %d)\n", LICMT_VERSION, LICT_BITSTREAM);
         return 0;
@@ -624,53 +734,70 @@ int main(int argc, char **argv) {
         else goto usage;
         ai++;
     }
-    if (argc - ai != 2 || (argv[1][0] != 'c' && argv[1][0] != 'd') || T < 16 || (T & 1) || jobs < 1) goto usage;
+    if (argc - ai != 2 || (argv[1][0] != 'c' && argv[1][0] != 'd') || argv[1][1] || T < 16 || (T & 1) || jobs < 1) goto usage;
+    tables_init();
 
     if (argv[1][0] == 'c') {
         Image im; int perm[4];
-        if (!read_pnm(argv[ai], &im)) { fprintf(stderr, "errore lettura PNM\n"); return 1; }
+        if (!read_pnm(argv[ai], &im)) { fprintf(stderr, "error reading PNM input\n"); return 1; }
         im.mode = 0;
-        if (bayer) { if (im.ch != 1 || (im.w & 1) || (im.h & 1)) { fprintf(stderr, "Bayer richiede PGM a dimensioni pari\n"); return 1; } im.mode = 1; }
+        if (bayer) {
+            if (im.ch != 1 || (im.w & 1) || (im.h & 1)) { fprintf(stderr, "Bayer mode needs a PGM with even width and height\n"); return 1; }
+            im.mode = 1;
+        }
         detect_perm(&im, perm);
         Tile *t; int n = make_tiles(im.w, im.h, T, &t);
-        size_t *off = malloc(sizeof(size_t) * n), *cap = malloc(sizeof(size_t) * n), tot = 0;
-        for (int i = 0; i < n; i++) { off[i] = tot; cap[i] = (size_t)t[i].w * t[i].h * im.ch * 3 + 4096; tot += cap[i]; }
-        Ctx c = { &im, t, perm, shm(tot), off, cap, shm(sizeof(size_t) * n), NULL };
-        if (!c.buf || !c.len) { fprintf(stderr, "memoria\n"); return 1; }
-        if (run_jobs(n, jobs, job_enc, &c)) { fprintf(stderr, "errore in un riquadro\n"); return 1; }
-        FILE *f = fopen(argv[ai + 1], "wb"); if (!f) return 1;
+        if (n < 1) { fprintf(stderr, "out of memory\n"); return 1; }
+        Job j; memset(&j, 0, sizeof j);
+        j.dec = 0; j.n = n; j.im = &im; j.t = t; j.perm = perm;
+        j.out = calloc(n, sizeof(U8 *)); j.len = calloc(n, sizeof(size_t));
+        if (!j.out || !j.len) { fprintf(stderr, "out of memory\n"); return 1; }
+        if (run_jobs(&j, jobs)) { fprintf(stderr, "error while compressing (out of memory?)\n"); return 1; }
+        FILE *f = fopen(argv[ai + 1], "wb"); if (!f) { fprintf(stderr, "cannot write %s\n", argv[ai + 1]); return 1; }
         fwrite("LICT", 1, 4, f); fputc(LICT_BITSTREAM, f);
         w32(f, im.w); w32(f, im.h); fputc(im.ch, f); fputc(im.mode, f); w32(f, im.maxval);
         for (int k = 0; k < 4; k++) fputc(perm[k], f);
         w32(f, T); w32(f, n);
-        size_t out = 0;
-        for (int i = 0; i < n; i++) { w32(f, (U32)c.len[i]); out += c.len[i]; }
-        for (int i = 0; i < n; i++) fwrite(c.buf + off[i], 1, c.len[i], f);
-        long fsz = ftell(f); fclose(f);
-        size_t raw = (size_t)im.w * im.h * im.ch * (im.maxval > 255 ? 2 : 1);
-        fprintf(stderr, "%zu -> %ld byte (%.3f bpp/canale, %d riquadri, %d processi)\n", raw, fsz, 8.0 * fsz / ((double)im.w * im.h * im.ch), n, jobs);
+        unsigned long long fsz = 31 + 4ull * n;
+        for (int i = 0; i < n; i++) { w32(f, (U32)j.len[i]); fsz += j.len[i]; }
+        for (int i = 0; i < n; i++) fwrite(j.out[i], 1, j.len[i], f);
+        if (fclose(f) != 0) { fprintf(stderr, "error writing %s\n", argv[ai + 1]); return 1; }
+        unsigned long long raw = (unsigned long long)im.w * im.h * im.ch * (im.maxval > 255 ? 2 : 1);
+        int used = jobs < n ? jobs : n;
+        fprintf(stderr, "%llu -> %llu bytes (%.3f bpp/channel, %d tiles, %d threads)\n", raw, fsz,
+                8.0 * (double)fsz / ((double)im.w * im.h * im.ch), n, used);
+        for (int i = 0; i < n; i++) free(j.out[i]);
+        free(j.out); free(j.len); free(t); free(im.pix);
     } else {
-        FILE *f = fopen(argv[ai], "rb"); if (!f) { fprintf(stderr, "file non trovato\n"); return 1; }
-        fseek(f, 0, SEEK_END); long L = ftell(f); fseek(f, 0, SEEK_SET);
-        U8 *b = malloc(L); if (fread(b, 1, L, f) != (size_t)L) return 1; fclose(f);
-        if (L < 31 || memcmp(b, "LICT", 4) || b[4] != LICT_BITSTREAM) { fprintf(stderr, "formato non valido\n"); return 1; }
+        size_t L; U8 *b = read_all(argv[ai], &L);
+        if (!b) { fprintf(stderr, "cannot read %s\n", argv[ai]); return 1; }
+        if (L < 31 || memcmp(b, "LICT", 4)) { fprintf(stderr, "not a LICT file\n"); return 1; }
+        if (b[4] != LICT_BITSTREAM) { fprintf(stderr, "unsupported LICT bitstream version %d (this licmt reads %d)\n", b[4], LICT_BITSTREAM); return 1; }
         Image im; int perm[4];
         im.w = r32(b + 5); im.h = r32(b + 9); im.ch = b[13]; im.mode = b[14]; im.maxval = r32(b + 15);
         for (int k = 0; k < 4; k++) perm[k] = b[19 + k];
         int Tf = r32(b + 23), n = r32(b + 27);
-        Tile *t; if (make_tiles(im.w, im.h, Tf, &t) != n) { fprintf(stderr, "intestazione incoerente\n"); return 1; }
+        Tile *t;
+        if (Tf < 16 || make_tiles(im.w, im.h, Tf, &t) != n) { fprintf(stderr, "inconsistent header\n"); return 1; }
+        if (L < 31 + 4ull * n) { fprintf(stderr, "truncated or corrupted file\n"); return 1; }
         size_t *off = malloc(sizeof(size_t) * n), *len = malloc(sizeof(size_t) * n), p = 31 + 4 * (size_t)n;
-        for (int i = 0; i < n; i++) { len[i] = r32(b + 31 + 4 * i); off[i] = p; p += len[i]; }
-        if (p != (size_t)L) { fprintf(stderr, "file troncato o corrotto\n"); return 1; }
-        U16 *dst = shm(sizeof(U16) * (size_t)im.w * im.h * im.ch);
-        Ctx c = { &im, t, perm, b, off, NULL, len, dst };
-        if (run_jobs(n, jobs, job_dec, &c)) { fprintf(stderr, "errore in un riquadro\n"); return 1; }
+        for (int i = 0; i < n; i++) { len[i] = r32(b + 31 + 4 * (size_t)i); off[i] = p; p += len[i]; }
+        if (p != L) { fprintf(stderr, "truncated or corrupted file\n"); return 1; }
+        U16 *dst = malloc(sizeof(U16) * (size_t)im.w * im.h * im.ch);
+        if (!dst) { fprintf(stderr, "out of memory\n"); return 1; }
+        Job j; memset(&j, 0, sizeof j);
+        j.dec = 1; j.n = n; j.im = &im; j.t = t; j.perm = perm; j.in = b; j.off = off; j.len = len; j.dst = dst;
+        if (run_jobs(&j, jobs)) { fprintf(stderr, "error while decompressing (out of memory?)\n"); return 1; }
         im.pix = malloc(sizeof(int) * (size_t)im.w * im.h * im.ch);
+        if (!im.pix) { fprintf(stderr, "out of memory\n"); return 1; }
         for (size_t i = 0; i < (size_t)im.w * im.h * im.ch; i++) im.pix[i] = dst[i];
-        if (!write_pnm(argv[ai + 1], &im)) { fprintf(stderr, "errore scrittura\n"); return 1; }
+        if (!write_pnm(argv[ai + 1], &im)) { fprintf(stderr, "error writing %s\n", argv[ai + 1]); return 1; }
+        free(im.pix); free(dst); free(off); free(len); free(t); free(b);
     }
     return 0;
 usage:
-    fprintf(stderr, "uso: licmt c [-b] [-t lato_riquadro] [-j processi] in.pgm|ppm out.lict\n     licmt d [-j processi] in.lict out.pgm|ppm\n");
+    fprintf(stderr, "licmt %s (bitstream LICT %d)\n"
+                    "usage: licmt c [-b] [-t tile_side] [-j threads] in.pgm|ppm out.lict\n"
+                    "       licmt d [-j threads] in.lict out.pgm|ppm\n", LICMT_VERSION, LICT_BITSTREAM);
     return 1;
 }

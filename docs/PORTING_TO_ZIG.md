@@ -37,13 +37,15 @@ must decode with the Zig version and vice versa. Treat `src/licmt.c` at tag `v1.
 
 ## Structure
 
-- The C code keeps model state in globals and uses `fork()` + `mmap` to process tiles in parallel. In Zig,
-  move all model state into a per-tile context struct and use threads; each tile must still start from a freshly
-  initialised model.
+- Since 1.1.0 all model state is in one `Model` struct per thread (`model_alloc` / `model_reset` / `model_free`),
+  and tiles run on a thread pool. This maps directly onto Zig: one `Model` per `std.Thread`, reset per tile.
+  `model_reset` must leave the model exactly as freshly initialised.
+- The constant tables (`stretchT`, `rec`) are computed once (`tables_init`) and shared read-only.
+  `rec[i] = (int)(65536.0 / (i + 1.6))` is a double division: keep it in `f64` and truncate.
 - Tile results must be written in tile order regardless of completion order (`-j` must not affect output).
 - Keep the CLI identical (`c`/`d`, `-b`, `-t`, `-j`, `--version`): rawarch calls licmt as a subprocess and parses
   its `--version` output (`licmt X.Y.Z (bitstream LICT N)`).
-- Memory: about 135 MB of model tables per concurrently processed tile.
+- Memory: about 135 MB of model tables per thread.
 
 ## Things you may change freely
 

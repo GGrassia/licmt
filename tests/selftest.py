@@ -10,6 +10,11 @@ and vice versa. A mismatch means the build is NOT compatible (typically: FMA con
 """
 import hashlib, os, subprocess, sys, tempfile
 
+
+def _default_licmt(here):
+    base = os.path.join(here, "..", "licmt")
+    return base + ".exe" if os.name == "nt" or (not os.path.exists(base) and os.path.exists(base + ".exe")) else base
+
 EXPECTED = "fe54a7d05ceda71b21138646f85b180e3e3d14127117e67822899ce7367d95ae"
 W = H = 512
 
@@ -30,7 +35,7 @@ def synth():
 
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
-    licmt = os.environ.get("LICMT", os.environ.get("RAWARCH_LICMT", os.path.join(here, "..", "licmt")))
+    licmt = os.environ.get("LICMT", os.environ.get("RAWARCH_LICMT", _default_licmt(here)))
     if not os.path.exists(licmt):
         sys.exit("licmt not found: run 'make' first (or set LICMT=/path/to/licmt)")
     with tempfile.TemporaryDirectory() as td:

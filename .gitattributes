@@ -1,0 +1,8 @@
+# test vectors and reference streams are binary: never convert line endings
+*.pgm binary
+*.ppm binary
+*.lict binary
+*.c text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+Makefile text eol=lf

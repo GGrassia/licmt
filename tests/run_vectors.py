@@ -10,8 +10,13 @@ The number of worker processes (-j) must not affect the output, so each vector i
 """
 import json, os, subprocess, sys, tempfile
 
+
+def _default_licmt(here):
+    base = os.path.join(here, "..", "licmt")
+    return base + ".exe" if os.name == "nt" or (not os.path.exists(base) and os.path.exists(base + ".exe")) else base
+
 here = os.path.dirname(os.path.abspath(__file__))
-licmt = os.environ.get("LICMT", os.path.join(here, "..", "licmt"))
+licmt = os.environ.get("LICMT", _default_licmt(here))
 vdir = os.path.join(here, "vectors")
 spec = json.load(open(os.path.join(vdir, "vectors.json")))
 fails = 0

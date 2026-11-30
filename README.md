@@ -9,13 +9,25 @@ camera file formats: it compresses PGM/PPM images.
 
 ## Build and test
 
+**Linux / macOS**
 ```bash
-make          # builds ./licmt  (requires a C11 compiler, 64-bit, POSIX: Linux, macOS, WSL)
+make          # builds ./licmt  (C11 compiler, 64-bit; links pthreads)
 make test     # reproducibility self-test + bitstream conformance vectors: BOTH must pass
 ./licmt --version
 ```
 
-**Never change the compiler flags in the Makefile.** See "Reproducibility" below.
+**Windows (native)**
+```bat
+build-windows.bat               :: needs MinGW-w64 gcc on PATH (MSYS2, WinLibs) or set CC=clang
+python tests\selftest.py
+python tests\run_vectors.py
+```
+Or cross-compile from Linux/macOS: `make windows` produces a static `licmt.exe` that depends only on
+`KERNEL32.dll` and `msvcrt.dll`. **Whatever produced the .exe, run both tests on the Windows machine before use.**
+MSVC is untested: if you use it, compile as C11 with `/O2 /fp:precise` (never `/fp:fast` or `/fp:contract`;
+the source refuses both) and the tests decide.
+
+**Never change the compiler flags.** See "Reproducibility" below.
 
 ## Usage
 
@@ -26,13 +38,14 @@ licmt d [-j JOBS] input.lict output.pgm|ppm                    # decompress
 
 - `-b`: input is a Bayer mosaic (single-channel PGM, even width and height). Strongly recommended for raw data.
 - `-t TILE`: tile side in pixels (even, ≥ 16; default 512). Larger tiles give slightly better ratio but less parallelism. The tile size is stored in the file; the decoder doesn't need it.
-- `-j JOBS`: worker processes (default: all cores). **Does not affect the output**: any `-j` produces identical bytes.
+- `-j JOBS`: worker threads (default: all cores). **Does not affect the output**: any `-j` produces identical bytes. Each thread holds one model (~135 MB), so RAM ≈ 135 MB × threads plus the image.
 
 Supported inputs: PGM (P5) and PPM (P6), maxval up to 65535.
 
 ## How it works (short version)
 
 The image is cut into tiles, each compressed independently with a fresh model (which is what allows parallelism).
+All model state lives in a per-thread `Model` struct that is reset at the start of every tile.
 Inside a tile, Bayer data is split into four colour planes; each pixel is predicted by blending ~13–15
 predictors (fixed, NLMS-adaptive, recursive least squares, inter-channel), the residual is decomposed into
 binary decisions, and those are coded with context-mixing models, logistic mixers, APM/SSE stages and a
@@ -57,6 +70,8 @@ Run `make test` on every new machine, compiler or build configuration.
 
 - Version: see `VERSION` and `CHANGELOG.md`.
 - Bitstream: **LICT 1** (frozen; see `docs/FORMAT.md`).
-- Tested: x86-64 Linux, gcc. Not yet tested on ARM / Apple Silicon: run `make test` there before relying on it.
-- Known limitation: uses `fork()` + shared memory for parallelism, so no native Windows build (use WSL).
+- Tested: x86-64 Linux (gcc; ThreadSanitizer and AddressSanitizer/UBSan clean). Windows x86-64 build cross-compiled
+  with MinGW-w64 gcc 13 compiles and links cleanly but **has not been executed yet**: run the tests on Windows first.
+  ARM / Apple Silicon: not yet tested; run `make test` there before relying on it.
+- Portable threads: pthreads on Linux/macOS, Win32 threads on Windows.
 - A port to Zig is planned: see `docs/PORTING_TO_ZIG.md`.

@@ -1,3 +1,4 @@
 licmt
+licmt.exe
 *.o
 __pycache__/
