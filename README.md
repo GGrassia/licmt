@@ -7,6 +7,10 @@ lossless compression built into cameras by 5–30%, at roughly 0.1–0.3 MB/s pe
 licmt is the codec underneath **rawarch**, but it is a standalone tool and knows nothing about
 camera file formats: it compresses PGM/PPM images.
 
+> **Note: this code is vibe-coded.** It was written largely with an AI assistant, and I'm well aware of it:
+> I don't claim to understand every line. The plan is to rewrite it in Zig, slowly, step by step, actually
+> understanding what I'm doing along the way (see `docs/PORTING_TO_ZIG.md`). Until then, trust the tests, not the author.
+
 ## Build and test
 
 **Linux / macOS**
